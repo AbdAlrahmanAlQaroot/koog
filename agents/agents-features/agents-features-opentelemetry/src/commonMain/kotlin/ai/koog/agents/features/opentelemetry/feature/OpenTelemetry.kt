@@ -46,6 +46,10 @@ import ai.koog.agents.features.opentelemetry.span.startNodeExecuteSpan
 import ai.koog.agents.features.opentelemetry.span.startStrategySpan
 import ai.koog.agents.features.opentelemetry.span.startSubgraphExecuteSpan
 import ai.koog.agents.mcp.metadata.McpMetadataKeys
+import ai.koog.prompt.message.Message
+import ai.koog.prompt.message.MessagePart
+import ai.koog.prompt.streaming.StreamFrame
+import ai.koog.prompt.streaming.toMessageResponse
 import ai.koog.serialization.JSONElement
 import ai.koog.serialization.JSONObject
 import ai.koog.serialization.JSONSerializer
@@ -53,6 +57,8 @@ import ai.koog.serialization.TypeToken
 import ai.koog.serialization.kotlinx.toKotlinxJsonElement
 import ai.koog.serialization.kotlinx.toKotlinxJsonObject
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Represents the OpenTelemetry integration feature for tracking and managing spans and contexts
@@ -285,6 +291,13 @@ public class OpenTelemetry {
         }
 
         //region Private Methods
+
+        private fun Message.Assistant.finishReasonsAttribute(): GenAIAttributes.Response.FinishReasons =
+            if (parts.any { it is MessagePart.Tool.Call }) {
+                GenAIAttributes.Response.FinishReasons(reasons = listOf(GenAIAttributes.Response.FinishReasonType.ToolCalls))
+            } else {
+                GenAIAttributes.Response.FinishReasons(reasons = listOf(GenAIAttributes.Response.FinishReasonType.Stop))
+            }
 
         private fun installCommon(
             config: OpenTelemetryConfig,
@@ -574,13 +587,7 @@ public class OpenTelemetry {
 
                 // Finish Reasons Attribute
                 eventContext.response?.let { message ->
-                    val finishReasonsAttribute =
-                        if (message.parts.any { it is ai.koog.prompt.message.MessagePart.Tool.Call }) {
-                            GenAIAttributes.Response.FinishReasons(reasons = listOf(GenAIAttributes.Response.FinishReasonType.ToolCalls))
-                        } else {
-                            GenAIAttributes.Response.FinishReasons(reasons = listOf(GenAIAttributes.Response.FinishReasonType.Stop))
-                        }
-                    inferenceSpan.addAttribute(finishReasonsAttribute)
+                    inferenceSpan.addAttribute(message.finishReasonsAttribute())
                 }
 
                 // Stop InferenceSpan
@@ -658,6 +665,107 @@ public class OpenTelemetry {
             }
 
             //endregion LLM Call
+
+            val streamedFrames = mutableMapOf<String, MutableList<StreamFrame>>()
+            val streamedFramesLock = Mutex()
+
+            pipeline.interceptLLMStreamingStarting(this) intercept@{ eventContext ->
+                logger.debug { "Execute OpenTelemetry before LLM streaming call handler" }
+
+                val patchedExecutionInfo = eventContext.executionInfo
+                    .appendRunId(eventContext.runId)
+                    .appendId(eventContext.eventId)
+
+                val parentSpan = spanCollector.getParentSpanForEvent(
+                    executionInfo = patchedExecutionInfo,
+                ) ?: return@intercept
+
+                val inferenceSpan = startInferenceSpan(
+                    tracer = tracer,
+                    contextFactory = contextFactory,
+                    parentSpan = parentSpan,
+                    id = eventContext.eventId,
+                    provider = eventContext.model.provider,
+                    runId = eventContext.runId,
+                    model = eventContext.model,
+                    messages = eventContext.prompt.messages.toList(),
+                    llmParams = eventContext.prompt.params,
+                    tools = eventContext.tools,
+                    spanAdapter = spanAdapter,
+                )
+
+                spanCollector.collectSpan(
+                    span = inferenceSpan,
+                    path = patchedExecutionInfo
+                )
+
+                streamedFramesLock.withLock { streamedFrames[eventContext.eventId] = mutableListOf() }
+            }
+
+            pipeline.interceptLLMStreamingFrameReceived(this) intercept@{ eventContext ->
+                streamedFramesLock.withLock { streamedFrames[eventContext.eventId]?.add(eventContext.streamFrame) }
+            }
+
+            pipeline.interceptLLMStreamingCompleted(this) intercept@{ eventContext ->
+                logger.debug { "Execute OpenTelemetry after LLM streaming call handler" }
+
+                val frames = streamedFramesLock.withLock { streamedFrames.remove(eventContext.eventId) }
+
+                val patchedExecutionInfo = eventContext.executionInfo
+                    .appendRunId(eventContext.runId)
+                    .appendId(eventContext.eventId)
+
+                val inferenceSpan = spanCollector.getStartedSpan(
+                    executionInfo = patchedExecutionInfo,
+                    eventId = eventContext.eventId,
+                    spanType = SpanType.INFERENCE
+                ) ?: return@intercept
+
+                val response = frames?.let { runCatching { it.toMessageResponse() }.getOrNull() }
+
+                response?.let { inferenceSpan.addAttribute(it.finishReasonsAttribute()) }
+
+                endInferenceSpan(
+                    span = inferenceSpan,
+                    message = response,
+                    model = eventContext.model,
+                    verbose = config.isVerbose,
+                    spanAdapter = spanAdapter,
+                )
+                spanCollector.removeSpan(
+                    span = inferenceSpan,
+                    path = patchedExecutionInfo
+                )
+            }
+
+            pipeline.interceptLLMStreamingFailed(this) intercept@{ eventContext ->
+                logger.debug { "Execute OpenTelemetry LLM streaming call failure handler" }
+
+                streamedFramesLock.withLock { streamedFrames.remove(eventContext.eventId) }
+
+                val patchedExecutionInfo = eventContext.executionInfo
+                    .appendRunId(eventContext.runId)
+                    .appendId(eventContext.eventId)
+
+                val inferenceSpan = spanCollector.getStartedSpan(
+                    executionInfo = patchedExecutionInfo,
+                    eventId = eventContext.eventId,
+                    spanType = SpanType.INFERENCE
+                ) ?: return@intercept
+
+                endInferenceSpan(
+                    span = inferenceSpan,
+                    message = null,
+                    model = eventContext.model,
+                    error = eventContext.error,
+                    verbose = config.isVerbose,
+                    spanAdapter = spanAdapter,
+                )
+                spanCollector.removeSpan(
+                    span = inferenceSpan,
+                    path = patchedExecutionInfo
+                )
+            }
 
             //region Tool Call
 
